@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "1.0.4",
+    [string]$Version = "1.0.4a",
     [string]$OutputRoot = "dist",
     [switch]$SkipBuild,
     [string]$TargetTriple = "x86_64-pc-windows-msvc"

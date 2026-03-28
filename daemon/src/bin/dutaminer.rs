@@ -28,7 +28,7 @@ use duta_core::{dutahash, types::H32};
 use serde::Deserialize;
 use serde_json::json;
 
-const RELEASE_VERSION: &str = env!("CARGO_PKG_VERSION");
+const RELEASE_VERSION: &str = "1.0.4a";
 
 #[derive(Parser, Debug)]
 #[command(

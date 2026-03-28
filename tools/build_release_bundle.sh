@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-1.0.4}"
+VERSION="${1:-1.0.4a}"
 TARGET_TRIPLE="${2:-x86_64-unknown-linux-gnu}"
 OUTPUT_ROOT="${3:-dist}"
 
