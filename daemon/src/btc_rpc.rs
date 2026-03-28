@@ -271,7 +271,7 @@ pub fn handle_getinfo(
     let next_bits = crate::store::expected_bits_next(data_dir).unwrap_or(bits);
 
     let v = json!({
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": env!("DUTA_RELEASE_VERSION"),
         "protocolversion": 1,
         "blocks": h,
         "bestblockhash": hash,

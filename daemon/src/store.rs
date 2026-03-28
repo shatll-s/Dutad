@@ -166,7 +166,7 @@ pub fn ensure_datadir_meta(data_dir: &str, network: &str) -> Result<(), String> 
         schema_version: DATA_DIR_SCHEMA_VERSION,
         network: network.to_string(),
         created_at: now,
-        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        app_version: env!("DUTA_RELEASE_VERSION").to_string(),
     };
     let s = serde_json::to_string_pretty(&m)
         .map_err(|e| format!("datadir_meta_encode_failed: {}", e))?;

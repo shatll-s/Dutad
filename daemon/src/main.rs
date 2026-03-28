@@ -33,7 +33,7 @@ const ANSI_YELLOW: &str = "\x1b[33m";
 const ANSI_BLUE: &str = "\x1b[34m";
 const ANSI_CYAN: &str = "\x1b[36m";
 const ANSI_WHITE: &str = "\x1b[37m";
-const RELEASE_VERSION: &str = "1.0.4a";
+const RELEASE_VERSION: &str = env!("DUTA_RELEASE_VERSION");
 
 fn console_tag(tag: &str, color: &str) -> String {
     format!("{}{}{: <8}{}", ANSI_BOLD, color, tag, ANSI_RESET)
@@ -261,7 +261,7 @@ fn print_startup_banner(
         ANSI_WHITE,
         format!(
             "DUTA daemon {} starting on {}",
-            env!("CARGO_PKG_VERSION"),
+            RELEASE_VERSION,
             net.as_str()
         ),
     );
@@ -1649,7 +1649,7 @@ fn start_rpc_servers(
                             "ok": is_ready,
                             "status": health_status,
                             "net": net_str.as_str(),
-                            "version": env!("CARGO_PKG_VERSION"),
+                            "version": RELEASE_VERSION,
                             "tip_height": tip_height,
                             "best_seen_height": best_seen_height,
                             "sync_progress": sync_progress,

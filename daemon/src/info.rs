@@ -19,7 +19,7 @@ pub fn info_json(
         "net": net,
         "tip": tip,
         "mempool_txids": mp_n,
-        "version": env!("CARGO_PKG_VERSION")
+        "version": env!("DUTA_RELEASE_VERSION")
     })
     .to_string()
 }

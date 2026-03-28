@@ -1249,7 +1249,7 @@ pub fn handle_rpc(body: &[u8], data_dir: &str, net: &str) -> Result<String, Stri
             Ok(ok(
                 id,
                 json!({
-                    "version": env!("CARGO_PKG_VERSION"),
+                    "version": env!("DUTA_RELEASE_VERSION"),
                     "protocolversion": 1,
                     "blocks": h,
                     "bestblockhash": hash,
@@ -1271,8 +1271,8 @@ pub fn handle_rpc(body: &[u8], data_dir: &str, net: &str) -> Result<String, Stri
         "getnetworkinfo" => {
             let p2p = crate::p2p::p2p_public_info();
             let v = json!({
-                "version": env!("CARGO_PKG_VERSION"),
-                "subversion": format!("/dutad:{}/", env!("CARGO_PKG_VERSION")),
+                "version": env!("DUTA_RELEASE_VERSION"),
+                "subversion": format!("/dutad:{}/", env!("DUTA_RELEASE_VERSION")),
                 "protocolversion": 1,
                 "network": net,
                 "connections": p2p.get("connections").cloned().unwrap_or(json!(0)),

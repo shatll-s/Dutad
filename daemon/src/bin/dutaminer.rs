@@ -28,7 +28,7 @@ use duta_core::{dutahash, types::H32};
 use serde::Deserialize;
 use serde_json::json;
 
-const RELEASE_VERSION: &str = "1.0.4a";
+const RELEASE_VERSION: &str = env!("DUTA_RELEASE_VERSION");
 
 #[derive(Parser, Debug)]
 #[command(

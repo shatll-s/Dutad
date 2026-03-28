@@ -8,6 +8,9 @@ description = "DUTA node daemon with RPC, P2P, and built-in solo mining tools."
 homepage = "https://dutago.xyz"
 readme = "../README.md"
 
+[package.metadata.duta]
+release-version = "1.0.4a"
+
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 duta-core = { path = "../core" }

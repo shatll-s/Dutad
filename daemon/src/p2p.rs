@@ -2336,7 +2336,7 @@ fn broadcast_tx_to_peer(addr: &str, cfg: &P2pConfig, txid: &str, tx: &serde_json
         stream.set_write_timeout(Some(Duration::from_secs(2))).ok();
         let hello = Msg::Hello {
             net: cfg.net.clone(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
+            version: env!("DUTA_RELEASE_VERSION").to_string(),
             genesis_hash: hello_genesis_hash(&cfg.net),
         };
         match send_msg(&mut stream, &hello).and_then(|_| {
@@ -2592,7 +2592,7 @@ fn handle_peer(
         &mut stream,
         &Msg::Hello {
             net: net.clone(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
+            version: env!("DUTA_RELEASE_VERSION").to_string(),
             genesis_hash: hello_genesis_hash(&net),
         },
     );
@@ -3368,7 +3368,7 @@ fn dial_once(addr: &str, data_dir: &str, net: &str) -> Result<(), String> {
         &mut stream,
         &Msg::Hello {
             net: net.to_string(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
+            version: env!("DUTA_RELEASE_VERSION").to_string(),
             genesis_hash: hello_genesis_hash(net),
         },
     )
@@ -3744,7 +3744,7 @@ pub fn broadcast_block(block: &ChainBlock) {
                 &mut stream,
                 &Msg::Hello {
                     net: cfg.net.clone(),
-                    version: env!("CARGO_PKG_VERSION").to_string(),
+                    version: env!("DUTA_RELEASE_VERSION").to_string(),
                     genesis_hash: hello_genesis_hash(&cfg.net),
                 },
             );
