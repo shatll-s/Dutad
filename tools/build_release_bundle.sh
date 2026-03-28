@@ -50,7 +50,6 @@ for package in "${PACKAGES[@]}"; do
 done
 
 mkdir -p "$BUNDLE_DIR"
-manifest_artifacts=()
 : > "${BUNDLE_DIR}/sha256sums.txt"
 
 for artifact in "${ARTIFACTS[@]}"; do
@@ -68,51 +67,7 @@ for artifact in "${ARTIFACTS[@]}"; do
   sha="$(sha256sum "$dest_path" | awk '{print $1}')"
   size="$(wc -c < "$dest_path" | tr -d ' ')"
   printf '%s  %s\n' "$sha" "$release_name" >> "${BUNDLE_DIR}/sha256sums.txt"
-  manifest_artifacts+=("{\"package\":\"${package}\",\"source_file\":\"${file}\",\"file\":\"${release_name}\",\"kind\":\"${kind}\",\"sha256\":\"${sha}\",\"bytes\":${size}}")
 done
-
-generated_at="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
-cargo_version="$(cargo --version)"
-rustc_version="$(rustc --version)"
-source_commit="$(git rev-parse HEAD)"
-
-{
-  echo "{"
-  echo "  \"name\": \"${BUNDLE_NAME}\","
-  echo "  \"version\": \"${VERSION}\","
-  echo "  \"source_commit\": \"${source_commit}\","
-  echo "  \"generated_at_utc\": \"${generated_at}\","
-  echo "  \"workspace\": \"${WORKSPACE_ROOT}\","
-  echo "  \"host_os\": \"linux\","
-  echo "  \"target_triple\": \"${TARGET_TRIPLE}\","
-  echo "  \"cargo_version\": \"${cargo_version}\","
-  echo "  \"rustc_version\": \"${rustc_version}\","
-  echo "  \"build_commands\": ["
-  for i in "${!PACKAGES[@]}"; do
-    pkg="${PACKAGES[$i]}"
-    if [[ "$TARGET_TRIPLE" == "x86_64-unknown-linux-gnu" ]]; then
-      cmd="cargo build --release -p ${pkg}"
-    else
-      cmd="cargo build --release --target ${TARGET_TRIPLE} -p ${pkg}"
-    fi
-    if [[ "$i" -lt $((${#PACKAGES[@]} - 1)) ]]; then
-      echo "    \"${cmd}\","
-    else
-      echo "    \"${cmd}\""
-    fi
-  done
-  echo "  ],"
-  echo "  \"artifacts\": ["
-  for i in "${!manifest_artifacts[@]}"; do
-    if [[ "$i" -lt $((${#manifest_artifacts[@]} - 1)) ]]; then
-      echo "    ${manifest_artifacts[$i]},"
-    else
-      echo "    ${manifest_artifacts[$i]}"
-    fi
-  done
-  echo "  ]"
-  echo "}"
-} > "${BUNDLE_DIR}/manifest.json"
 
 tar -C "${WORKSPACE_ROOT}/${OUTPUT_ROOT}" -czf "${WORKSPACE_ROOT}/${OUTPUT_ROOT}/${BUNDLE_NAME}.tar.gz" "${BUNDLE_NAME}"
 

@@ -46,7 +46,6 @@ if (-not $SkipBuild) {
 
 New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
 
-$manifestArtifacts = @()
 $hashLines = New-Object System.Collections.Generic.List[string]
 
 foreach ($artifact in $artifacts) {
@@ -61,43 +60,9 @@ foreach ($artifact in $artifacts) {
     $hash = (Get-FileHash -Algorithm SHA256 $destPath).Hash.ToLowerInvariant()
     $size = (Get-Item $destPath).Length
 
-    $manifestArtifacts += [pscustomobject]@{
-        package = $artifact.package
-        source_file = $artifact.target
-        file = $artifact.release
-        kind = $artifact.kind
-        sha256 = $hash
-        bytes = $size
-    }
     $hashLines.Add("$hash  $($artifact.release)")
 }
-
-$manifest = [ordered]@{
-    name = $bundleName
-    version = $Version
-    source_commit = (& git rev-parse HEAD)
-    generated_at_utc = (Get-Date).ToUniversalTime().ToString("o")
-    workspace = $workspaceRoot
-    host_os = "windows"
-    target_triple = $TargetTriple
-    cargo_version = (& cargo --version)
-    rustc_version = (& rustc --version)
-    build_commands = @(
-        $packages | ForEach-Object {
-            if ($TargetTriple -eq "x86_64-pc-windows-msvc") {
-                "cargo build --release -p $_"
-            } else {
-                "cargo build --release --target $TargetTriple -p $_"
-            }
-        }
-    )
-    artifacts = $manifestArtifacts
-}
-
-$manifestPath = Join-Path $bundleDir "manifest.json"
 $hashPath = Join-Path $bundleDir "sha256sums.txt"
-
-$manifest | ConvertTo-Json -Depth 6 | Set-Content -Encoding ASCII $manifestPath
 $hashLines | Set-Content -Encoding ASCII $hashPath
 
 Write-Host "Release bundle ready: $bundleDir"
