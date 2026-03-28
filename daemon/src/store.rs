@@ -248,6 +248,30 @@ pub fn txid_from_value(v: &serde_json::Value) -> Result<String, String> {
     Ok(hash::sha3_256_hex(&body))
 }
 
+fn txid_from_chain_value(v: &serde_json::Value) -> Result<String, String> {
+    let mut tx = v.clone();
+    if let Some(obj) = tx.as_object_mut() {
+        for key in [
+            "size",
+            "txid",
+            "hash",
+            "hex",
+            "vsize",
+            "weight",
+            "confirmations",
+            "blockhash",
+            "height",
+            "in_active_chain",
+            "time",
+            "timereceived",
+        ] {
+            obj.remove(key);
+        }
+    }
+    let body = canon_json::canonical_json_bytes(&tx)?;
+    Ok(hash::sha3_256_hex(&body))
+}
+
 pub fn merkle32_from_txids(txids: &[String]) -> Result<String, String> {
     if txids.is_empty() {
         return Err("merkle_empty".to_string());
@@ -925,7 +949,7 @@ fn parse_txs_from_block(b: &ChainBlock) -> Result<Vec<(String, serde_json::Value
         if matches!(k.as_str(), "__order" | "transactions" | "txids") {
             continue;
         }
-        let computed = txid_from_value(vv)?;
+        let computed = txid_from_chain_value(vv)?;
         if computed != *k {
             return Err(format!("txid_mismatch key={} computed={}", k, computed));
         }
@@ -3221,5 +3245,52 @@ mod tests_a5 {
             "size": 321
         });
         assert_eq!(txid_from_value(&base).unwrap(), txid_from_value(&with_policy).unwrap());
+    }
+
+    #[test]
+    fn txid_from_chain_value_keeps_fee_in_block_identity() {
+        let base = json!({
+            "vin":[{"txid":"aa","vout":0}],
+            "vout":[{"address":"test1111111111111111111111111111111111111111","value":1234}]
+        });
+        let with_fee = json!({
+            "vin":[{"txid":"aa","vout":0}],
+            "vout":[{"address":"test1111111111111111111111111111111111111111","value":1234}],
+            "fee": 1000
+        });
+        assert_ne!(
+            txid_from_chain_value(&base).unwrap(),
+            txid_from_chain_value(&with_fee).unwrap()
+        );
+    }
+
+    #[test]
+    fn parse_txs_from_block_accepts_legacy_fee_keyed_block_txs() {
+        let tx = json!({
+            "vin":[{"txid":"aa","vout":0}],
+            "vout":[{"address":"test1111111111111111111111111111111111111111","value":1234}],
+            "fee": 1000
+        });
+        let txid = txid_from_chain_value(&tx).unwrap();
+        let merkle = merkle32_from_txids(&[txid.clone()]).unwrap();
+        let block = ChainBlock {
+            height: 1,
+            hash32: "11".repeat(32),
+            bits: pow_start_bits(Network::Mainnet),
+            chainwork: work_from_bits(pow_start_bits(Network::Mainnet)),
+            timestamp: Some(1),
+            prevhash32: Some(genesis_hash(Network::Mainnet).to_string()),
+            merkle32: Some(merkle),
+            nonce: Some(0),
+            miner: Some("miner-a".to_string()),
+            pow_digest32: Some("11".repeat(32)),
+            txs: Some(json!({
+                txid.clone(): tx,
+                "__order": [txid.clone()]
+            })),
+        };
+        let parsed = parse_txs_from_block(&block).expect("legacy keyed block txs should parse");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].0, txid);
     }
 }
