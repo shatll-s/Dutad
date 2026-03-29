@@ -160,6 +160,7 @@ fn template_tx_for_block(txv: &serde_json::Value) -> serde_json::Value {
     let mut tx = txv.clone();
     if let Some(obj) = tx.as_object_mut() {
         obj.remove("size");
+        obj.remove("fee");
     }
     tx
 }
@@ -1353,6 +1354,46 @@ mod tests {
         let stored_after: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&mempool_path).unwrap()).unwrap();
         assert_eq!(stored_after, mempool);
+    }
+
+    #[test]
+    fn build_work_template_strips_policy_fields_from_block_tx_values() {
+        let mut p = std::env::temp_dir();
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        p.push(format!("duta-work-strip-policy-{}", uniq));
+        std::fs::create_dir_all(&p).unwrap();
+        let data_dir = p.to_string_lossy().to_string();
+        store::ensure_datadir_meta(&data_dir, "testnet").unwrap();
+        store::bootstrap(&data_dir).unwrap();
+
+        let tx = json!({
+            "vin":[{"txid":"aa","vout":0}],
+            "vout":[{"address":"test1111111111111111111111111111111111111111","value":1000}],
+            "fee": 10,
+            "size": 321
+        });
+        let txid = crate::store::txid_from_value(&tx).unwrap();
+        let mempool = json!({
+            "txids":[txid.clone()],
+            "txs": { txid.clone(): tx }
+        });
+        let mempool_path = format!("{}/mempool.json", data_dir);
+        std::fs::write(&mempool_path, serde_json::to_vec(&mempool).unwrap()).unwrap();
+
+        let tpl = super::build_work_template(
+            &data_dir,
+            "test1111111111111111111111111111111111111111",
+            false,
+            "test1111111111111111111111111111111111111111",
+        )
+        .unwrap();
+
+        let block_tx = tpl["txs"][txid.clone()].clone();
+        assert!(block_tx.get("fee").is_none());
+        assert!(block_tx.get("size").is_none());
     }
 
     #[test]
