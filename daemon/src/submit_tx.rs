@@ -594,6 +594,16 @@ fn sanitize_mempool_value(v: &serde_json::Value) -> Option<serde_json::Value> {
         })
         .unwrap_or_default();
 
+    let sanitize_key = |old_key: &str, txv: &serde_json::Value| {
+        let mut tx_for_id = txv.clone();
+        if let Some(obj) = tx_for_id.as_object_mut() {
+            obj.remove("size");
+        }
+        normalize_submitted_txid(Some(old_key), &tx_for_id)
+            .or_else(|_| submit_path_txid(&tx_for_id))
+            .unwrap_or_else(|_| old_key.to_string())
+    };
+
     if let Some(old_ids) = mp.get("txids").and_then(|x| x.as_array()) {
         for item in old_ids {
             let Some(old_key) = item.as_str() else {
@@ -604,11 +614,7 @@ fn sanitize_mempool_value(v: &serde_json::Value) -> Option<serde_json::Value> {
                 changed = true;
                 continue;
             };
-            let mut tx_for_id = txv.clone();
-            if let Some(obj) = tx_for_id.as_object_mut() {
-                obj.remove("size");
-            }
-            let new_key = store::txid_from_value(&tx_for_id).unwrap_or_else(|_| old_key.to_string());
+            let new_key = sanitize_key(old_key, txv);
             if new_key != old_key {
                 changed = true;
             }
@@ -620,11 +626,7 @@ fn sanitize_mempool_value(v: &serde_json::Value) -> Option<serde_json::Value> {
     }
 
     for (old_key, txv) in txs_obj.iter() {
-        let mut tx_for_id = txv.clone();
-        if let Some(obj) = tx_for_id.as_object_mut() {
-            obj.remove("size");
-        }
-        let new_key = store::txid_from_value(&tx_for_id).unwrap_or_else(|_| old_key.clone());
+        let new_key = sanitize_key(old_key, txv);
         if new_key != *old_key {
             changed = true;
         }
@@ -1677,15 +1679,11 @@ mod tests {
         let data_dir = temp_datadir("load-mempool-confirmed-reconcile");
         crate::store::ensure_datadir_meta(&data_dir, "mainnet").unwrap();
 
-        let tx = json!({
+        let chain_tx = json!({
             "vin":[{"txid":"a","vout":0}],
-            "vout":[{"address":"dut1111111111111111111111111111111111111111","value":1}],
-            "fee": 1000,
-            "size": 123
+            "vout":[{"address":"dut1111111111111111111111111111111111111111","value":1}]
         });
-        let mut tx_for_id = tx.clone();
-        tx_for_id.as_object_mut().expect("tx object").remove("size");
-        let txid = txid_from_value(&tx_for_id).expect("canonical txid");
+        let txid = txid_from_value(&chain_tx).expect("canonical txid");
         let merkle = crate::store::merkle32_from_txids(std::slice::from_ref(&txid)).unwrap();
 
         let chain = vec![json!({
@@ -1699,7 +1697,7 @@ mod tests {
             "nonce": 1u64,
             "miner": "dut1miner",
             "txs": {
-                txid.clone(): tx_for_id.clone()
+                txid.clone(): chain_tx.clone()
             }
         })];
         std::fs::write(
@@ -1709,6 +1707,12 @@ mod tests {
         .unwrap();
         crate::store::bootstrap(&data_dir).unwrap();
 
+        let tx = json!({
+            "vin":[{"txid":"a","vout":0}],
+            "vout":[{"address":"dut1111111111111111111111111111111111111111","value":1}],
+            "fee": 1000,
+            "size": 123
+        });
         let mp = json!({
             "txids": [txid.clone()],
             "txs": {
