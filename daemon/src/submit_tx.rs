@@ -307,6 +307,40 @@ fn txid_is_confirmed_in_chain(data_dir: &str, txid: &str) -> bool {
     false
 }
 
+fn find_chain_txid_alias(data_dir: &str, submit_style_txid: &str) -> Option<String> {
+    let tip_h = crate::store::tip_fields(data_dir)
+        .map(|(height, _, _, _)| height)
+        .unwrap_or(0);
+    let mut max_h = tip_h;
+    for h in (tip_h.saturating_add(1))..=(tip_h.saturating_add(8)) {
+        if crate::store::block_at(data_dir, h).is_some() {
+            max_h = h;
+        } else {
+            break;
+        }
+    }
+    for h in (0..=max_h).rev() {
+        let Some(block) = crate::store::block_at(data_dir, h) else {
+            continue;
+        };
+        let Some(txs) = block.txs.as_ref().and_then(|v| v.as_object()) else {
+            continue;
+        };
+        for (chain_txid, txv) in txs {
+            if matches!(chain_txid.as_str(), "__order" | "transactions" | "txids") {
+                continue;
+            }
+            if txid_from_value(txv)
+                .map(|candidate| candidate == submit_style_txid)
+                .unwrap_or(false)
+            {
+                return Some(chain_txid.clone());
+            }
+        }
+    }
+    None
+}
+
 fn reconcile_confirmed_txs_against_chain(data_dir: &str, mp: &mut serde_json::Value) -> bool {
     let Some(txs_obj) = mp.get("txs").and_then(|x| x.as_object()) else {
         return false;
@@ -664,9 +698,23 @@ fn validate_tx_basic_db(
             return Err("double_spend".to_string());
         }
 
-        let (value, created_height, is_coinbase, pkh) =
-            crate::store::utxo_get(data_dir, prev_txid, prev_vout)
-                .ok_or_else(|| "input_not_found".to_string())?;
+        let (resolved_prev_txid, value, created_height, is_coinbase, pkh) =
+            if let Some((value, created_height, is_coinbase, pkh)) =
+                crate::store::utxo_get(data_dir, prev_txid, prev_vout)
+            {
+                (prev_txid.to_string(), value, created_height, is_coinbase, pkh)
+            } else if let Some(chain_txid) = find_chain_txid_alias(data_dir, prev_txid) {
+                let (value, created_height, is_coinbase, pkh) =
+                    crate::store::utxo_get(data_dir, &chain_txid, prev_vout)
+                        .ok_or_else(|| "input_not_found".to_string())?;
+                (chain_txid, value, created_height, is_coinbase, pkh)
+            } else {
+                return Err("input_not_found".to_string());
+            };
+        let resolved_op = outpoint_str(&resolved_prev_txid, prev_vout);
+        if mp_spent.contains(&resolved_op) {
+            return Err("double_spend".to_string());
+        }
 
         if is_coinbase {
             let age = tip_h.saturating_sub(created_height);
@@ -810,6 +858,40 @@ fn submit_tx_status_and_detail(code: &str) -> (tiny_http::StatusCode, serde_json
             tiny_http::StatusCode(500),
             json!({"error":code,"detail":code}),
         ),
+    }
+}
+
+enum SubmitTxIngestOutcome {
+    Accepted(String),
+    Orphaned(String),
+}
+
+fn ingest_tx_with_orphan_fallback(
+    data_dir: &str,
+    txid_opt: Option<&str>,
+    tx: &serde_json::Value,
+) -> Result<SubmitTxIngestOutcome, String> {
+    match ingest_tx(data_dir, txid_opt, tx) {
+        Ok(txid) => Ok(SubmitTxIngestOutcome::Accepted(txid)),
+        Err(e) if e == "input_not_found" => {
+            let tx_bytes =
+                serde_json::to_vec(tx).map_err(|er| format!("json_encode_failed: {}", er))?;
+            let txid = txid_opt
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| txid_from_value(tx).unwrap_or_else(|_| hash::sha3_256_hex(&tx_bytes)));
+            let mut mp = load_mempool(data_dir);
+            if mp.get("txids").and_then(|x| x.as_array()).is_none() {
+                mp["txids"] = json!([]);
+            }
+            if mp.get("txs").and_then(|x| x.as_object()).is_none() {
+                mp["txs"] = json!({});
+            }
+            orphan_add(&mut mp, &txid, tx, tx_bytes.len());
+            save_mempool(data_dir, &mp)?;
+            Ok(SubmitTxIngestOutcome::Orphaned(txid))
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -999,8 +1081,21 @@ pub fn handle_submit_tx(
     let tx_bytes_len = serde_json::to_vec(&tx).map(|b| b.len()).unwrap_or(0);
     let min_fee = required_relay_fee(tx_bytes_len);
 
-    let txid = match ingest_tx(data_dir, txid_field.as_deref(), &tx) {
-        Ok(t) => t,
+    let txid = match ingest_tx_with_orphan_fallback(data_dir, txid_field.as_deref(), &tx) {
+        Ok(SubmitTxIngestOutcome::Accepted(t)) => t,
+        Ok(SubmitTxIngestOutcome::Orphaned(t)) => {
+            wlog!(
+                "[dutad] SUBMIT_TX_ORPHAN txid={} size={}",
+                short_txid(&t),
+                tx_bytes_len
+            );
+            respond_json(
+                request,
+                tiny_http::StatusCode(200),
+                json!({"ok":true,"txid":t,"orphaned":true,"detail":"waiting_for_input","size":tx_bytes_len}).to_string(),
+            );
+            return;
+        }
         Err(e) => {
             wlog!(
                 "[dutad] SUBMIT_TX_REJECT txid={} reason={} size={}",
@@ -1045,13 +1140,17 @@ pub fn handle_submit_tx(
 #[cfg(test)]
 mod tests {
     use super::{
-        enforce_mempool_caps, ingest_tx_p2p, load_mempool, parse_submit_tx_request,
+        enforce_mempool_caps, ingest_tx_p2p, ingest_tx_with_orphan_fallback, load_mempool,
+        parse_submit_tx_request,
         prune_confirmed_txids_from_mempool_file, rebuild_mempool_txids,
         reconcile_confirmed_mempool_file, sanitize_mempool_value, save_mempool,
-        txid_from_value,
+        txid_from_value, SubmitTxIngestOutcome,
         txid_is_valid,
+        find_chain_txid_alias,
     };
-    use duta_core::address;
+    use crate::canon_json;
+    use duta_core::{address, H32};
+    use duta_core::hash;
     use ed25519_dalek::{Signer, SigningKey};
     use serde_json::json;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1117,6 +1216,53 @@ mod tests {
             input_value,
             duta_core::netparams::Network::Mainnet,
         )
+    }
+
+    fn txid_from_chain_style_value(v: &serde_json::Value) -> String {
+        let mut tx = v.clone();
+        if let Some(obj) = tx.as_object_mut() {
+            for key in [
+                "size",
+                "txid",
+                "hash",
+                "hex",
+                "vsize",
+                "weight",
+                "confirmations",
+                "blockhash",
+                "height",
+                "in_active_chain",
+                "time",
+                "timereceived",
+            ] {
+                obj.remove(key);
+            }
+        }
+        let body = canon_json::canonical_json_bytes(&tx).expect("canonical tx json");
+        hash::sha3_256_hex(&body)
+    }
+
+    fn leading_zero_bits(bytes: &[u8]) -> u32 {
+        let mut total = 0u32;
+        for b in bytes {
+            let z = b.leading_zeros();
+            total = total.saturating_add(z);
+            if z != 8 {
+                break;
+            }
+        }
+        total
+    }
+
+    fn header80_for_test(prevhash32: &str, merkle32: &str, timestamp: u64, bits: u64) -> [u8; 80] {
+        let prev = H32::from_hex(prevhash32).expect("prevhash");
+        let merkle = H32::from_hex(merkle32).expect("merkle");
+        let mut out = [0u8; 80];
+        out[0..32].copy_from_slice(prev.as_bytes());
+        out[32..64].copy_from_slice(merkle.as_bytes());
+        out[64..72].copy_from_slice(&timestamp.to_le_bytes());
+        out[72..80].copy_from_slice(&bits.to_le_bytes());
+        out
     }
 
     #[test]
@@ -1466,5 +1612,314 @@ mod tests {
         let second = ingest_tx_p2p(&data_dir, &stored_txid, &tx).expect("second ingest");
         assert!(!second.accepted_new);
         assert!(second.promoted.is_empty());
+    }
+
+    #[test]
+    fn http_submit_orphans_missing_input_instead_of_hard_rejecting() {
+        let data_dir = temp_datadir("http-orphan-submit");
+        crate::store::ensure_datadir_meta(&data_dir, "mainnet").unwrap();
+
+        let tx = signed_tx_for_test(&"ab".repeat(32), 0, 50_000);
+        let txid = super::txid_from_value(&tx).expect("txid");
+
+        let outcome =
+            ingest_tx_with_orphan_fallback(&data_dir, None, &tx).expect("http orphan fallback");
+        match outcome {
+            SubmitTxIngestOutcome::Orphaned(got) => assert_eq!(got, txid),
+            SubmitTxIngestOutcome::Accepted(got) => {
+                panic!("expected orphaned outcome, got accepted {}", got)
+            }
+        }
+
+        let mp = load_mempool(&data_dir);
+        assert!(mp["txids"].as_array().cloned().unwrap_or_default().is_empty());
+        assert!(mp["txs"].as_object().map(|o| o.is_empty()).unwrap_or(true));
+
+        let orphans = super::load_orphan_pool(&data_dir);
+        assert_eq!(orphans["txids"], json!([txid.clone()]));
+        assert!(orphans["txs"].get(&txid).is_some());
+        assert!(orphans["meta"].get(&txid).is_some());
+    }
+
+    #[test]
+    fn restore_from_seed_style_submit_orphans_when_submit_node_lacks_input() {
+        let seed_data_dir = temp_datadir("restore-seed-source");
+        let submit_data_dir = temp_datadir("restore-seed-submit");
+        crate::store::ensure_datadir_meta(&seed_data_dir, "mainnet").unwrap();
+        crate::store::ensure_datadir_meta(&submit_data_dir, "mainnet").unwrap();
+
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let pkh_hex = address::pkh_to_hex(&address::pkh_from_pubkey(&sk.verifying_key().to_bytes()));
+        let prev_txid = "cd".repeat(32);
+        put_utxo_with_pkh(&seed_data_dir, &prev_txid, 0, 50_000, 100, &pkh_hex);
+
+        let tx = signed_tx_for_test(&prev_txid, 0, 50_000);
+        let txid = super::txid_from_value(&tx).expect("txid");
+
+        // Submit node intentionally does not have the seed UTXO yet.
+        let outcome = ingest_tx_with_orphan_fallback(&submit_data_dir, None, &tx)
+            .expect("missing input should orphan, not hard reject");
+        match outcome {
+            SubmitTxIngestOutcome::Orphaned(got) => assert_eq!(got, txid),
+            SubmitTxIngestOutcome::Accepted(got) => {
+                panic!("expected orphaned outcome, got accepted {}", got)
+            }
+        }
+
+        let orphans = super::load_orphan_pool(&submit_data_dir);
+        assert_eq!(orphans["txids"], json!([txid.clone()]));
+        assert!(orphans["txs"].get(&txid).is_some());
+    }
+
+    #[test]
+    fn restore_from_seed_runtime_promotes_orphan_after_parent_block_accept() {
+        let data_dir = temp_datadir("restore-seed-runtime-promote");
+        crate::store::ensure_datadir_meta(&data_dir, "mainnet").unwrap();
+
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let pkh = address::pkh_from_pubkey(&sk.verifying_key().to_bytes());
+        let recv_addr =
+            address::pkh_to_address_for_network(duta_core::netparams::Network::Mainnet, &pkh);
+
+        let funding_tx = json!({
+            "vin":[{"txid":"ef".repeat(32),"vout":0}],
+            "vout":[{"address":recv_addr,"value":50_000}]
+        });
+        let funding_txid = txid_from_value(&funding_tx).expect("funding txid");
+        let block1_merkle =
+            crate::store::merkle32_from_txids(std::slice::from_ref(&funding_txid)).unwrap();
+        let block1 = json!({
+            "height": 1,
+            "hash32": format!("0000{}", "11".repeat(30)),
+            "bits": duta_core::netparams::pow_start_bits(duta_core::Network::Mainnet),
+            "chainwork": duta_core::netparams::pow_start_bits(duta_core::Network::Mainnet),
+            "timestamp": 1_700_100_000u64,
+            "prevhash32": duta_core::netparams::genesis_hash(duta_core::Network::Mainnet),
+            "merkle32": block1_merkle,
+            "nonce": 1u64,
+            "miner": "dut1runtimepromote11111111111111111111111111111111111",
+            "pow_digest32": format!("0000{}", "11".repeat(30)),
+            "txs": {
+                funding_txid.clone(): funding_tx
+            }
+        });
+        std::fs::write(
+            format!("{}/chain.json", data_dir),
+            serde_json::to_string(&vec![block1.clone()]).unwrap(),
+        )
+        .unwrap();
+        crate::store::bootstrap(&data_dir).unwrap();
+
+        let parent_tx = signed_tx_for_test(&funding_txid, 0, 50_000);
+        let parent_txid = txid_from_value(&parent_tx).expect("parent txid");
+        let child_tx_restore =
+            signed_tx_for_test(&parent_txid, 0, 50_000 - super::required_relay_fee(256));
+        let child_restore_txid = txid_from_value(&child_tx_restore).expect("restore child txid");
+
+        let parent_submit = super::ingest_tx(&data_dir, None, &parent_tx).expect("parent tx ingest");
+        assert_eq!(parent_submit, parent_txid);
+        let mp_with_parent = load_mempool(&data_dir);
+        let parent_mempool_tx = mp_with_parent["txs"]
+            .get(&parent_txid)
+            .cloned()
+            .expect("stored parent tx");
+        let parent_chain_txid = txid_from_chain_style_value(&parent_mempool_tx);
+        let outcome = ingest_tx_with_orphan_fallback(&data_dir, None, &child_tx_restore)
+            .expect("child submit should orphan");
+        match outcome {
+            SubmitTxIngestOutcome::Orphaned(got) => assert_eq!(got, child_restore_txid),
+            SubmitTxIngestOutcome::Accepted(got) => {
+                panic!("expected orphaned child outcome, got accepted {}", got)
+            }
+        }
+
+        let orphan_after_submit = super::load_orphan_pool(&data_dir);
+        let mempool_after_submit = load_mempool(&data_dir);
+        assert!(
+            orphan_after_submit["txids"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .any(|v| v.as_str() == Some(&child_restore_txid))
+        );
+        let miner = recv_addr.as_str();
+        let work_scope = format!("{}#work", miner);
+        let tpl = crate::work::build_work_template(&data_dir, miner, false, &work_scope).unwrap();
+        let work_id = tpl["work_id"]
+            .as_str()
+            .expect("work id")
+            .to_string();
+        let item = crate::work::peek_work(&work_id).expect("work item");
+        assert_eq!(item.height, 2);
+        assert_eq!(item.prevhash32, block1["hash32"].as_str().unwrap().to_string());
+        let mut prolonged_item = item.clone();
+        prolonged_item.expires_at = crate::now_ts().saturating_add(900);
+        crate::work::insert_test_work(&work_id, prolonged_item);
+
+        let anchor = H32::from_hex(&item.anchor_hash32).unwrap_or_else(H32::zero);
+        let dataset = duta_core::dutahash::build_dataset_for_version(
+            item.pow_version,
+            item.epoch,
+            anchor,
+            item.mem_mb,
+        );
+        let nonce = (0u64..500_000)
+            .find(|nonce| {
+                let digest = duta_core::dutahash::pow_digest_for_version(
+                    item.pow_version,
+                    &item.header,
+                    *nonce,
+                    item.height,
+                    anchor,
+                    dataset.as_slice(),
+                );
+                leading_zero_bits(digest.0.as_slice()) >= item.bits as u32
+            })
+            .expect("nonce for accepted parent block");
+        let mut block2 = crate::submit_work::build_mined_block_from_work_nonce(&work_id, nonce, false)
+            .expect("build mined block from work");
+        if let Some(txs_obj) = block2.txs.as_ref().and_then(|v| v.as_object()) {
+            let mut keyed = serde_json::Map::new();
+            let mut ordered = Vec::new();
+            for (old_key, tx_value) in txs_obj.iter() {
+                if old_key == "__order" || old_key == "transactions" || old_key == "txids" {
+                    continue;
+                }
+                let chain_key = txid_from_chain_style_value(tx_value);
+                ordered.push(chain_key.clone());
+                keyed.insert(chain_key, tx_value.clone());
+            }
+            keyed.insert("__order".to_string(), json!(ordered.clone()));
+            block2.txs = Some(serde_json::Value::Object(keyed));
+            block2.merkle32 = Some(crate::store::merkle32_from_txids(&ordered).unwrap());
+        }
+        let block2_header = header80_for_test(
+            block2.prevhash32.as_deref().expect("prevhash"),
+            block2.merkle32.as_deref().expect("merkle"),
+            block2.timestamp.expect("timestamp"),
+            block2.bits,
+        );
+        let accepted_nonce = (0u64..500_000)
+            .find(|nonce| {
+                let digest = duta_core::dutahash::pow_digest_for_version(
+                    item.pow_version,
+                    &block2_header,
+                    *nonce,
+                    block2.height,
+                    anchor,
+                    dataset.as_slice(),
+                );
+                leading_zero_bits(digest.0.as_slice()) >= item.bits as u32
+            })
+            .expect("nonce for rekeyed parent block");
+        let accepted_digest = duta_core::dutahash::pow_digest_for_version(
+            item.pow_version,
+            &block2_header,
+            accepted_nonce,
+            block2.height,
+            anchor,
+            dataset.as_slice(),
+        );
+        block2.nonce = Some(accepted_nonce);
+        block2.hash32 = accepted_digest.to_hex();
+        block2.pow_digest32 = Some(accepted_digest.to_hex());
+        let accepted = crate::submit_work::accept_mined_block(&data_dir, &block2)
+            .expect("parent block should accept");
+
+        let orphan_after_promote = super::load_orphan_pool(&data_dir);
+        let mempool_after_promote = load_mempool(&data_dir);
+        let mempool_txids_after_promote = mempool_after_promote["txids"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let alias_found = find_chain_txid_alias(&data_dir, &parent_txid);
+        let alias_utxo_exists = alias_found
+            .as_ref()
+            .and_then(|txid| crate::store::utxo_get(&data_dir, txid, 0))
+            .is_some();
+
+        let mut artifact_root = std::path::PathBuf::from("D:/LAB/TMP");
+        std::fs::create_dir_all(&artifact_root).unwrap();
+        artifact_root.push(format!(
+            "restore-submit-runtime-promote-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&artifact_root).unwrap();
+        std::fs::write(
+            artifact_root.join("summary.json"),
+            serde_json::to_vec_pretty(&json!({
+                "funding_txid": funding_txid,
+                "parent_txid": parent_txid,
+                "parent_chain_txid": parent_chain_txid,
+                "child_restore_txid": child_restore_txid,
+                "alias_found_after_accept": alias_found,
+                "alias_utxo_exists_after_accept": alias_utxo_exists,
+                "submit_child_outcome": "orphaned",
+                "accepted_block_status": accepted.get("status").cloned().unwrap_or(json!(null)),
+                "accepted_block_height": accepted.get("height").cloned().unwrap_or(json!(null)),
+                "orphaned_after_submit": orphan_after_submit["txids"].as_array().map(|a| a.len()).unwrap_or(0),
+                "restore_child_promoted_after_block_accept": mempool_txids_after_promote.iter().any(|v| v.as_str() == Some(child_restore_txid.as_str())),
+                "restore_child_still_in_orphan_after_block_accept": orphan_after_promote["txids"].as_array().map(|a| a.iter().any(|v| v.as_str() == Some(child_restore_txid.as_str()))).unwrap_or(false)
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            artifact_root.join("submit.child.restore.json"),
+            serde_json::to_vec_pretty(&child_tx_restore).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            artifact_root.join("parent.block.accepted.json"),
+            serde_json::to_vec_pretty(&serde_json::to_value(&block2).unwrap()).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            artifact_root.join("orphans.after_submit.json"),
+            serde_json::to_vec_pretty(&orphan_after_submit).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            artifact_root.join("orphans.after_promote.json"),
+            serde_json::to_vec_pretty(&orphan_after_promote).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            artifact_root.join("mempool.after_submit.json"),
+            serde_json::to_vec_pretty(&mempool_after_submit).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            artifact_root.join("mempool.after_promote.json"),
+            serde_json::to_vec_pretty(&mempool_after_promote).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            artifact_root.join("accepted.response.json"),
+            serde_json::to_vec_pretty(&accepted).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            artifact_root.join("work.template.json"),
+            serde_json::to_vec_pretty(&tpl).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            mempool_txids_after_promote
+                .iter()
+                .any(|v| v.as_str() == Some(&child_restore_txid))
+        );
+        assert!(
+            !orphan_after_promote["txids"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .any(|v| v.as_str() == Some(&child_restore_txid))
+        );
     }
 }
