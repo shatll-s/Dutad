@@ -189,6 +189,68 @@ fn pow_cache() -> &'static Mutex<Option<(u8, u64, H32, usize, Arc<Vec<u8>>)>> {
     POW_CACHE.get_or_init(|| Mutex::new(None))
 }
 
+#[cfg(test)]
+static TEST_POW_MEM_MB_OVERRIDE: OnceLock<Mutex<Option<usize>>> = OnceLock::new();
+#[cfg(test)]
+static TEST_POW_MEM_MB_OVERRIDE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+#[cfg(test)]
+pub(crate) struct TestPowMemMbOverrideGuard {
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+fn test_pow_mem_mb_override() -> &'static Mutex<Option<usize>> {
+    TEST_POW_MEM_MB_OVERRIDE.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(test)]
+fn test_pow_mem_mb_override_lock() -> &'static Mutex<()> {
+    TEST_POW_MEM_MB_OVERRIDE_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+pub(crate) fn pow_mem_mb_for_height(pow_version: u8, height: u64) -> usize {
+    #[cfg(test)]
+    if let Some(mem_mb) = crate::lock_or_recover(
+        test_pow_mem_mb_override(),
+        "store_test_pow_mem_mb_override",
+    )
+    .as_ref()
+    .copied()
+    {
+        return mem_mb;
+    }
+
+    dutahash::stage_mem_mb_for_version(pow_version, height)
+}
+
+#[cfg(test)]
+fn set_test_pow_mem_mb_override(mem_mb: Option<usize>) {
+    *crate::lock_or_recover(
+        test_pow_mem_mb_override(),
+        "store_test_pow_mem_mb_override",
+    ) = mem_mb;
+    if let Ok(mut cache) = pow_cache().lock() {
+        *cache = None;
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn override_test_pow_mem_mb(mem_mb: usize) -> TestPowMemMbOverrideGuard {
+    let guard = crate::lock_or_recover(
+        test_pow_mem_mb_override_lock(),
+        "store_test_pow_mem_mb_override_lock",
+    );
+    set_test_pow_mem_mb_override(Some(mem_mb));
+    TestPowMemMbOverrideGuard { _guard: guard }
+}
+
+#[cfg(test)]
+impl Drop for TestPowMemMbOverrideGuard {
+    fn drop(&mut self) {
+        set_test_pow_mem_mb_override(None);
+    }
+}
+
 fn leading_zero_bits(d: &H32) -> u32 {
     let mut n: u32 = 0;
     for &b in d.as_bytes().iter() {
@@ -327,7 +389,7 @@ fn anchor_hash32_from_tree(blocks: &sled::Tree, pow_version: u8, height: u64) ->
 
 fn dataset_for(pow_version: u8, height: u64, anchor_hash32: H32) -> Arc<Vec<u8>> {
     let epoch = dutahash::epoch_number_for_version(pow_version, height);
-    let mem_mb = dutahash::stage_mem_mb_for_version(pow_version, height);
+    let mem_mb = pow_mem_mb_for_height(pow_version, height);
 
     // Fast path: cached epoch+anchor.
     if let Ok(mut g) = pow_cache().lock() {
@@ -355,6 +417,7 @@ fn dataset_for(pow_version: u8, height: u64, anchor_hash32: H32) -> Arc<Vec<u8>>
     ))
 }
 
+#[cfg(not(test))]
 pub(crate) fn prewarm_pow_dataset(pow_version: u8, height: u64, anchor_hash32: H32) {
     let _ = dataset_for(pow_version, height, anchor_hash32);
 }
@@ -777,16 +840,19 @@ fn classify_pow_outcome(
 }
 
 /// Open sled DB under {data_dir}/db (e.g. /opt/cpucoin/data/testnet/db)
-static DB_CACHE: OnceLock<(String, sled::Db)> = OnceLock::new();
+static DB_CACHE: OnceLock<Mutex<HashMap<String, sled::Db>>> = OnceLock::new();
+
+fn db_cache() -> &'static Mutex<HashMap<String, sled::Db>> {
+    DB_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn open_db(data_dir: &str) -> Result<sled::Db, String> {
     let p = format!("{}/db", data_dir.trim_end_matches('/'));
 
-    // Reuse a single sled::Db handle within the process to avoid lock contention
-    // when multiple async RPC handlers open the DB concurrently.
-    if let Some((cached_p, db)) = DB_CACHE.get() {
-        if cached_p == &p {
-            return Ok(db.clone());
-        }
+    // Reuse sled handles per absolute db path so temp validation datadirs and the
+    // live node datadir never alias to the same cached handle inside one process.
+    if let Some(db) = crate::lock_or_recover(db_cache(), "store_db_cache").get(&p).cloned() {
+        return Ok(db);
     }
 
     // First open: Sled uses a file lock; on restart storms or concurrent opens we can hit WouldBlock.
@@ -794,8 +860,7 @@ fn open_db(data_dir: &str) -> Result<sled::Db, String> {
     for attempt in 0..20u32 {
         match sled::open(&p) {
             Ok(db) => {
-                // Best-effort cache; ignore if already set/raced.
-                let _ = DB_CACHE.set((p.clone(), db.clone()));
+                crate::lock_or_recover(db_cache(), "store_db_cache").insert(p.clone(), db.clone());
                 return Ok(db);
             }
             Err(e) => {
@@ -3417,6 +3482,64 @@ mod tests_a5 {
 
         let _ = std::fs::remove_dir_all(&data_dir);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn open_db_keeps_distinct_handles_per_datadir() {
+        let left_dir = temp_datadir("db-cache-left");
+        let right_dir = temp_datadir("db-cache-right");
+        ensure_datadir_meta(&left_dir, "mainnet").unwrap();
+        ensure_datadir_meta(&right_dir, "mainnet").unwrap();
+        bootstrap(&left_dir).unwrap();
+        bootstrap(&right_dir).unwrap();
+
+        let left_db = open_db(&left_dir).unwrap();
+        let left_blocks = tree_blocks(&left_db).unwrap();
+        let left_hash_index = tree_hash_index(&left_db).unwrap();
+        let left_meta = tree_meta(&left_db).unwrap();
+        let left_block = ChainBlock {
+            height: 1,
+            hash32: "11".repeat(32),
+            bits: pow_start_bits(Network::Mainnet),
+            chainwork: work_from_bits(pow_start_bits(Network::Mainnet)),
+            timestamp: Some(1),
+            prevhash32: Some(genesis_hash(Network::Mainnet).to_string()),
+            merkle32: Some("22".repeat(32)),
+            nonce: Some(1),
+            miner: Some("miner-left".to_string()),
+            pow_digest32: Some("11".repeat(32)),
+            txs: None,
+        };
+        put_block_db(&left_blocks, &left_block).unwrap();
+        put_hash_index_db(&left_hash_index, &left_block.hash32, left_block.height).unwrap();
+        set_tip_fields_db(
+            &left_meta,
+            left_block.height,
+            left_block.hash32.clone(),
+            left_block.chainwork,
+            left_block.bits,
+        )
+        .unwrap();
+        left_db.flush().unwrap();
+
+        let right_db = open_db(&right_dir).unwrap();
+        let right_blocks = tree_blocks(&right_db).unwrap();
+        let right_meta = tree_meta(&right_db).unwrap();
+
+        assert!(block_at_from_tree(&right_blocks, 1).is_none());
+        let right_tip = tip_fields_from_tree(&right_meta).unwrap();
+        assert_eq!(right_tip.0, 0);
+        assert_eq!(right_tip.1, genesis_hash(Network::Mainnet).to_string());
+
+        drop(right_meta);
+        drop(right_blocks);
+        drop(right_db);
+        drop(left_meta);
+        drop(left_hash_index);
+        drop(left_blocks);
+        drop(left_db);
+        let _ = std::fs::remove_dir_all(&left_dir);
+        let _ = std::fs::remove_dir_all(&right_dir);
     }
 
     #[test]

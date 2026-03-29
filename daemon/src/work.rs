@@ -36,6 +36,8 @@ pub(crate) struct WorkItem {
 }
 
 static WORK_MAP: OnceLock<Mutex<HashMap<String, WorkItem>>> = OnceLock::new();
+#[cfg(test)]
+static WORK_TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 const MAX_OUTSTANDING_WORK_TOTAL: usize = 4096;
 const MAX_OUTSTANDING_WORK_PER_MINER: usize = 64;
 static WORK_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -46,6 +48,16 @@ fn work_map() -> &'static Mutex<HashMap<String, WorkItem>> {
 
 fn work_map_lock() -> std::sync::MutexGuard<'static, HashMap<String, WorkItem>> {
     crate::lock_or_recover(work_map(), "work_map")
+}
+
+#[cfg(test)]
+fn work_test_lock() -> &'static Mutex<()> {
+    WORK_TEST_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+#[cfg(test)]
+pub(crate) fn lock_test_work_registry() -> std::sync::MutexGuard<'static, ()> {
+    crate::lock_or_recover(work_test_lock(), "work_test_lock")
 }
 
 fn now_ts() -> u64 {
@@ -657,7 +669,7 @@ pub(crate) fn build_work_template(
     };
 
     let epoch = dutahash::epoch_number_for_version(pow_version, height);
-    let mem_mb = dutahash::stage_mem_mb_for_version(pow_version, height);
+    let mem_mb = store::pow_mem_mb_for_height(pow_version, height);
     let created_at = ts;
     let expires_at = created_at.saturating_add(30);
 
@@ -829,6 +841,7 @@ pub(crate) fn build_work_template(
     }
 
     submit_work::prewarm_dataset(pow_version, epoch, anchor_hash32, mem_mb);
+    #[cfg(not(test))]
     {
         let anchor_for_store = anchor_hash32;
         std::thread::spawn(move || {
@@ -1112,6 +1125,13 @@ pub(crate) fn take_work(work_id: &str) -> Option<WorkItem> {
 pub(crate) fn insert_test_work(work_id: &str, item: WorkItem) {
     let mut map = work_map_lock();
     map.insert(work_id.to_string(), item);
+}
+
+#[cfg(test)]
+pub(crate) fn reset_test_work_registry() {
+    let mut map = work_map_lock();
+    map.clear();
+    WORK_SEQ.store(1, Ordering::Relaxed);
 }
 
 #[cfg(test)]

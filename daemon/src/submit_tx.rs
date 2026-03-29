@@ -82,11 +82,30 @@ fn chain_style_txid_for_submit(v: &serde_json::Value) -> Result<String, String> 
 }
 
 fn submit_path_txid(v: &serde_json::Value) -> Result<String, String> {
-    if v.get("fee").is_some() {
-        chain_style_txid_for_submit(v)
-    } else {
-        store::txid_from_value(v)
+    store::txid_from_value(v)
+}
+
+fn normalize_submitted_txid(
+    txid_opt: Option<&str>,
+    tx: &serde_json::Value,
+) -> Result<String, String> {
+    let canonical_txid = submit_path_txid(tx)?;
+    let Some(txid) = txid_opt.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(canonical_txid);
+    };
+
+    if txid.eq_ignore_ascii_case(&canonical_txid) {
+        return Ok(canonical_txid);
     }
+
+    if tx.get("fee").is_some() {
+        let chain_style_txid = chain_style_txid_for_submit(tx)?;
+        if txid.eq_ignore_ascii_case(&chain_style_txid) {
+            return Ok(canonical_txid);
+        }
+    }
+
+    Err("txid_mismatch".to_string())
 }
 
 fn required_relay_fee(tx_bytes: usize) -> u64 {
@@ -589,7 +608,7 @@ fn sanitize_mempool_value(v: &serde_json::Value) -> Option<serde_json::Value> {
             if let Some(obj) = tx_for_id.as_object_mut() {
                 obj.remove("size");
             }
-            let new_key = submit_path_txid(&tx_for_id).unwrap_or_else(|_| old_key.to_string());
+            let new_key = store::txid_from_value(&tx_for_id).unwrap_or_else(|_| old_key.to_string());
             if new_key != old_key {
                 changed = true;
             }
@@ -605,7 +624,7 @@ fn sanitize_mempool_value(v: &serde_json::Value) -> Option<serde_json::Value> {
         if let Some(obj) = tx_for_id.as_object_mut() {
             obj.remove("size");
         }
-        let new_key = submit_path_txid(&tx_for_id).unwrap_or_else(|_| old_key.clone());
+        let new_key = store::txid_from_value(&tx_for_id).unwrap_or_else(|_| old_key.clone());
         if new_key != *old_key {
             changed = true;
         }
@@ -845,7 +864,7 @@ fn parse_submit_tx_request(
         if !txid_is_valid(txid) {
             return Err("invalid_txid");
         }
-        if !txid.eq_ignore_ascii_case(&canonical_txid) {
+        if normalize_submitted_txid(Some(txid), tx).is_err() {
             return Err("txid_mismatch");
         }
         return Ok((tx.clone(), Some(canonical_txid)));
@@ -908,10 +927,8 @@ fn ingest_tx_with_orphan_fallback(
         Err(e) if e == "input_not_found" => {
             let tx_bytes =
                 serde_json::to_vec(tx).map_err(|er| format!("json_encode_failed: {}", er))?;
-            let txid = txid_opt
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| submit_path_txid(tx).unwrap_or_else(|_| hash::sha3_256_hex(&tx_bytes)));
+            let txid = normalize_submitted_txid(txid_opt, tx)
+                .unwrap_or_else(|_| submit_path_txid(tx).unwrap_or_else(|_| hash::sha3_256_hex(&tx_bytes)));
             let mut mp = load_mempool(data_dir);
             if mp.get("txids").and_then(|x| x.as_array()).is_none() {
                 mp["txids"] = json!([]);
@@ -938,10 +955,7 @@ pub fn ingest_tx(
         return Err("tx_too_large".to_string());
     }
     let canonical_txid = submit_path_txid(tx).unwrap_or_else(|_| hash::sha3_256_hex(&tx_bytes));
-    let txid = txid_opt
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| canonical_txid.clone());
+    let txid = normalize_submitted_txid(txid_opt, tx).unwrap_or_else(|_| canonical_txid.clone());
 
     let mut mp = load_mempool(data_dir);
 
@@ -1356,7 +1370,8 @@ mod tests {
             "txid": fee_canonical.to_uppercase()
         }))
         .expect("fee payload should parse");
-        assert_eq!(parsed.1.as_deref(), Some(fee_canonical.as_str()));
+        let internal_txid = submit_path_txid(&parsed.0).expect("internal txid");
+        assert_eq!(parsed.1.as_deref(), Some(internal_txid.as_str()));
     }
 
     #[test]
@@ -1398,7 +1413,7 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_mempool_value_keeps_fee_keyed_identity_for_submit_payloads() {
+    fn sanitize_mempool_value_repairs_fee_decorated_entries_to_internal_txid() {
         let tx = json!({
             "vin":[{"txid":"a","vout":0}],
             "vout":[{"address":"dut1111111111111111111111111111111111111111","value":1}],
@@ -1408,14 +1423,18 @@ mod tests {
         let mut tx_for_id = tx.clone();
         tx_for_id.as_object_mut().expect("tx object").remove("size");
         let canonical = submit_path_txid(&tx_for_id).expect("canonical txid");
+        let legacy_fee_key = super::chain_style_txid_for_submit(&tx_for_id).expect("legacy fee key");
         let mp = json!({
-            "txids": [canonical.clone()],
+            "txids": [legacy_fee_key.clone()],
             "txs": {
-                canonical.clone(): tx
+                legacy_fee_key.clone(): tx
             }
         });
 
-        assert!(sanitize_mempool_value(&mp).is_none());
+        let repaired = sanitize_mempool_value(&mp).expect("fee-decorated entry should repair");
+        assert_eq!(repaired["txids"], json!([canonical.clone()]));
+        assert!(repaired["txs"].get(&canonical).is_some());
+        assert!(repaired["txs"].get(&legacy_fee_key).is_none());
     }
 
     #[test]
@@ -1447,7 +1466,7 @@ mod tests {
             .as_array()
             .map(|a| {
                 a.iter()
-                    .any(|v| v.as_str().map(|s| s.eq(chain_txid.as_str())).unwrap_or(false))
+                    .any(|v| v.as_str().map(|s| s.eq(submit_txid.as_str())).unwrap_or(false))
             })
             .unwrap_or(false);
 
@@ -1472,7 +1491,7 @@ mod tests {
                     SubmitTxIngestOutcome::Accepted(_) => "accepted",
                     SubmitTxIngestOutcome::Orphaned(_) => "orphaned"
                 },
-                "orphan_contains_txid": orphan_contains_txid
+                "orphan_contains_submit_txid": orphan_contains_txid
             }))
             .unwrap(),
         )
@@ -1482,7 +1501,7 @@ mod tests {
             serde_json::to_vec_pretty(&orphans).unwrap(),
         )
         .unwrap();
-        assert_eq!(submit_txid, chain_txid);
+        assert_ne!(submit_txid, chain_txid);
         assert!(matches!(outcome, SubmitTxIngestOutcome::Orphaned(_)));
         assert!(orphan_contains_txid);
     }
@@ -1787,13 +1806,14 @@ mod tests {
 
     #[test]
     fn restore_from_seed_runtime_promotes_orphan_after_parent_block_accept() {
+        let _pow_mem_mb_override = crate::store::override_test_pow_mem_mb(1);
         let data_dir = temp_datadir("restore-seed-runtime-promote");
         crate::store::ensure_datadir_meta(&data_dir, "mainnet").unwrap();
+        let net = duta_core::Network::Mainnet;
 
         let sk = SigningKey::from_bytes(&[7u8; 32]);
         let pkh = address::pkh_from_pubkey(&sk.verifying_key().to_bytes());
-        let recv_addr =
-            address::pkh_to_address_for_network(duta_core::netparams::Network::Mainnet, &pkh);
+        let recv_addr = address::pkh_to_address_for_network(net, &pkh);
 
         let funding_tx = json!({
             "vin":[{"txid":"ef".repeat(32),"vout":0}],
@@ -1805,10 +1825,10 @@ mod tests {
         let block1 = json!({
             "height": 1,
             "hash32": format!("0000{}", "11".repeat(30)),
-            "bits": duta_core::netparams::pow_start_bits(duta_core::Network::Mainnet),
-            "chainwork": duta_core::netparams::pow_start_bits(duta_core::Network::Mainnet),
+            "bits": duta_core::netparams::pow_start_bits(net),
+            "chainwork": duta_core::netparams::pow_start_bits(net),
             "timestamp": 1_700_100_000u64,
-            "prevhash32": duta_core::netparams::genesis_hash(duta_core::Network::Mainnet),
+            "prevhash32": duta_core::netparams::genesis_hash(net),
             "merkle32": block1_merkle,
             "nonce": 1u64,
             "miner": "dut1runtimepromote11111111111111111111111111111111111",
@@ -1824,10 +1844,14 @@ mod tests {
         .unwrap();
         crate::store::bootstrap(&data_dir).unwrap();
 
-        let parent_tx = signed_tx_for_test(&funding_txid, 0, 50_000);
+        let parent_tx = signed_tx_for_network(&funding_txid, 0, 50_000, net);
         let parent_txid = txid_from_value(&parent_tx).expect("parent txid");
-        let child_tx_restore =
-            signed_tx_for_test(&parent_txid, 0, 50_000 - super::required_relay_fee(256));
+        let child_tx_restore = signed_tx_for_network(
+            &parent_txid,
+            0,
+            50_000 - super::required_relay_fee(256),
+            net,
+        );
         let child_restore_txid = txid_from_value(&child_tx_restore).expect("restore child txid");
 
         let parent_submit = super::ingest_tx(&data_dir, None, &parent_tx).expect("parent tx ingest");
@@ -1840,6 +1864,10 @@ mod tests {
         let parent_chain_txid = txid_from_chain_style_value(&parent_mempool_tx);
         let outcome = ingest_tx_with_orphan_fallback(&data_dir, None, &child_tx_restore)
             .expect("child submit should orphan");
+        let submit_child_txid = match &outcome {
+            SubmitTxIngestOutcome::Orphaned(got) => got.clone(),
+            SubmitTxIngestOutcome::Accepted(got) => got.clone(),
+        };
         match outcome {
             SubmitTxIngestOutcome::Orphaned(got) => assert_eq!(got, child_restore_txid),
             SubmitTxIngestOutcome::Accepted(got) => {
@@ -1867,6 +1895,8 @@ mod tests {
         let item = crate::work::peek_work(&work_id).expect("work item");
         assert_eq!(item.height, 2);
         assert_eq!(item.prevhash32, block1["hash32"].as_str().unwrap().to_string());
+        assert_eq!(item.mem_mb, 1);
+        let test_pow_mem_mb = crate::store::pow_mem_mb_for_height(item.pow_version, item.height);
         let mut prolonged_item = item.clone();
         prolonged_item.expires_at = crate::now_ts().saturating_add(900);
         crate::work::insert_test_work(&work_id, prolonged_item);
@@ -1876,7 +1906,7 @@ mod tests {
             item.pow_version,
             item.epoch,
             anchor,
-            item.mem_mb,
+            test_pow_mem_mb,
         );
         let nonce = (0u64..500_000)
             .find(|nonce| {
@@ -1976,8 +2006,8 @@ mod tests {
                 "accepted_block_status": accepted.get("status").cloned().unwrap_or(json!(null)),
                 "accepted_block_height": accepted.get("height").cloned().unwrap_or(json!(null)),
                 "orphaned_after_submit": orphan_after_submit["txids"].as_array().map(|a| a.len()).unwrap_or(0),
-                "restore_child_promoted_after_block_accept": mempool_txids_after_promote.iter().any(|v| v.as_str() == Some(child_restore_txid.as_str())),
-                "restore_child_still_in_orphan_after_block_accept": orphan_after_promote["txids"].as_array().map(|a| a.iter().any(|v| v.as_str() == Some(child_restore_txid.as_str()))).unwrap_or(false)
+                "restore_child_promoted_after_block_accept": mempool_txids_after_promote.iter().any(|v| v.as_str() == Some(submit_child_txid.as_str())),
+                "restore_child_still_in_orphan_after_block_accept": orphan_after_promote["txids"].as_array().map(|a| a.iter().any(|v| v.as_str() == Some(submit_child_txid.as_str()))).unwrap_or(false)
             }))
             .unwrap(),
         )
@@ -2025,7 +2055,7 @@ mod tests {
         assert!(
             mempool_txids_after_promote
                 .iter()
-                .any(|v| v.as_str() == Some(&child_restore_txid))
+                .any(|v| v.as_str() == Some(&submit_child_txid))
         );
         assert!(
             !orphan_after_promote["txids"]
@@ -2033,7 +2063,7 @@ mod tests {
                 .cloned()
                 .unwrap_or_default()
                 .iter()
-                .any(|v| v.as_str() == Some(&child_restore_txid))
+                .any(|v| v.as_str() == Some(&submit_child_txid))
         );
     }
 }

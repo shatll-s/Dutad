@@ -272,6 +272,7 @@ fn get_dataset_cached(pow_version: u8, epoch: u64, anchor_hash: H32, mem_mb: usi
 }
 
 pub(crate) fn prewarm_dataset(pow_version: u8, epoch: u64, anchor_hash: H32, mem_mb: usize) {
+    #[cfg(not(test))]
     {
         let g = dataset_cache_lock();
         if let Some(ent) = g.as_ref() {
@@ -283,19 +284,23 @@ pub(crate) fn prewarm_dataset(pow_version: u8, epoch: u64, anchor_hash: H32, mem
                 return;
             }
         }
+        thread::spawn(move || {
+            let started = Instant::now();
+            let _ = get_dataset_cached(pow_version, epoch, anchor_hash, mem_mb);
+            wlog!(
+                "[dutad] SUBMIT_DATASET_PREWARM pow_version={} epoch={} mem_mb={} elapsed_ms={}",
+                pow_version,
+                epoch,
+                mem_mb,
+                started.elapsed().as_millis()
+            );
+        });
     }
 
-    thread::spawn(move || {
-        let started = Instant::now();
-        let _ = get_dataset_cached(pow_version, epoch, anchor_hash, mem_mb);
-        wlog!(
-            "[dutad] SUBMIT_DATASET_PREWARM pow_version={} epoch={} mem_mb={} elapsed_ms={}",
-            pow_version,
-            epoch,
-            mem_mb,
-            started.elapsed().as_millis()
-        );
-    });
+    #[cfg(test)]
+    {
+        let _ = (pow_version, epoch, anchor_hash, mem_mb);
+    }
 }
 
 fn leading_zero_bits(h: &H32) -> u32 {
@@ -496,7 +501,8 @@ pub(crate) fn build_mined_block_from_work_nonce(
     let _work_snapshot_meta = (item.created_at, item.tx_count, item.fees_total);
 
     let anchor_hash = H32::from_hex(&item.anchor_hash32).unwrap_or_else(H32::zero);
-    let dataset = get_dataset_cached(item.pow_version, item.epoch, anchor_hash, item.mem_mb);
+    let mem_mb = crate::store::pow_mem_mb_for_height(item.pow_version, item.height);
+    let dataset = get_dataset_cached(item.pow_version, item.epoch, anchor_hash, mem_mb);
     let d = dutahash::pow_digest_for_version(
         item.pow_version,
         &item.header,
@@ -775,6 +781,10 @@ mod tests {
     use duta_core::types::H32;
     use serde_json::json;
 
+    fn reset_work_registry() {
+        crate::work::reset_test_work_registry();
+    }
+
     #[test]
     fn work_id_validation_requires_fixed_hex_shape() {
         assert!(work_id_is_valid(
@@ -859,6 +869,9 @@ mod tests {
 
     #[test]
     fn low_difficulty_submit_does_not_consume_work_item() {
+        let _registry_guard = crate::work::lock_test_work_registry();
+        let _pow_mem_mb_override = crate::store::override_test_pow_mem_mb(1);
+        reset_work_registry();
         let work_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let header = [0u8; 80];
         crate::work::insert_test_work(
@@ -915,6 +928,9 @@ mod tests {
 
     #[test]
     fn mined_block_builder_uses_pow_v4_work_items() {
+        let _registry_guard = crate::work::lock_test_work_registry();
+        let _pow_mem_mb_override = crate::store::override_test_pow_mem_mb(1);
+        reset_work_registry();
         let work_id = "abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd";
         let header = [0u8; 80];
         let height = 1u64;
@@ -923,7 +939,10 @@ mod tests {
             duta_core::dutahash::POW_VERSION_V4,
             height,
         );
-        let mem_mb = 1usize;
+        let mem_mb = crate::store::pow_mem_mb_for_height(
+            duta_core::dutahash::POW_VERSION_V4,
+            height,
+        );
         let dataset = duta_core::dutahash::build_dataset_for_version(
             duta_core::dutahash::POW_VERSION_V4,
             epoch,
@@ -976,6 +995,8 @@ mod tests {
 
     #[test]
     fn submit_freshness_gate_rejects_same_tip_work_after_material_template_change() {
+        let _registry_guard = crate::work::lock_test_work_registry();
+        reset_work_registry();
         let mut p = std::env::temp_dir();
         let uniq = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1031,6 +1052,8 @@ mod tests {
 
     #[test]
     fn submit_freshness_gate_keeps_same_tip_work_when_template_is_unchanged() {
+        let _registry_guard = crate::work::lock_test_work_registry();
+        reset_work_registry();
         let mut p = std::env::temp_dir();
         let uniq = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
