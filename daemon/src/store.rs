@@ -1537,24 +1537,69 @@ pub fn rollback_to_height(data_dir: &str, target_height: u64) -> Result<(), Stri
     Ok(())
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+fn export_tree_snapshot(src: &sled::Tree, dst: &sled::Tree) -> Result<(), String> {
+    for item in src.iter() {
+        let (k, v) = item.map_err(|e| format!("tree_iter_failed: {}", e))?;
+        dst.insert(k, v)
+            .map_err(|e| format!("tree_insert_failed: {}", e))?;
+    }
+    Ok(())
+}
+
+fn tip_identity_from_meta(meta: &sled::Tree) -> Result<(u64, String, u64, u64), String> {
+    tip_fields_from_tree(meta).ok_or_else(|| "tip_identity_missing".to_string())
+}
+
+fn write_datadir_meta_snapshot(src: &Path, dst: &Path) -> Result<(), String> {
     if !src.exists() {
         return Ok(());
     }
-    fs::create_dir_all(dst).map_err(|e| format!("dir_create_failed: {}", e))?;
-    for entry in fs::read_dir(src).map_err(|e| format!("dir_read_failed: {}", e))? {
-        let entry = entry.map_err(|e| format!("dir_entry_failed: {}", e))?;
-        let ty = entry
-            .file_type()
-            .map_err(|e| format!("file_type_failed: {}", e))?;
-        let from = entry.path();
-        let to = dst.join(entry.file_name());
-        if ty.is_dir() {
-            copy_dir_recursive(&from, &to)?;
-        } else if ty.is_file() {
-            fs::copy(&from, &to).map_err(|e| format!("file_copy_failed: {}", e))?;
-        }
+    let body = fs::read(src).map_err(|e| format!("meta_read_failed: {}", e))?;
+    fs::write(dst, body).map_err(|e| format!("meta_write_failed: {}", e))
+}
+
+fn export_reorg_validation_db(data_dir: &str, tmp: &Path) -> Result<(), String> {
+    let src_db = open_db(data_dir)?;
+    let src_meta = tree_meta(&src_db)?;
+    let src_blocks = tree_blocks(&src_db)?;
+    let src_hash_index = tree_hash_index(&src_db)?;
+    let src_utxo = tree_utxo(&src_db)?;
+    let src_undo = tree_undo(&src_db)?;
+
+    let before = tip_identity_from_meta(&src_meta)?;
+
+    let db_dst = tmp.join("db");
+    fs::create_dir_all(&db_dst).map_err(|e| format!("dir_create_failed: {}", e))?;
+    let tmp_db = sled::open(&db_dst).map_err(|e| format!("db_open_failed: {}", e))?;
+    let tmp_meta = tree_meta(&tmp_db)?;
+    let tmp_blocks = tree_blocks(&tmp_db)?;
+    let tmp_hash_index = tree_hash_index(&tmp_db)?;
+    let tmp_utxo = tree_utxo(&tmp_db)?;
+    let tmp_undo = tree_undo(&tmp_db)?;
+
+    export_tree_snapshot(&src_meta, &tmp_meta)?;
+    export_tree_snapshot(&src_blocks, &tmp_blocks)?;
+    export_tree_snapshot(&src_hash_index, &tmp_hash_index)?;
+    export_tree_snapshot(&src_utxo, &tmp_utxo)?;
+    export_tree_snapshot(&src_undo, &tmp_undo)?;
+    tmp_db.flush()
+        .map_err(|e| format!("db_flush_failed: {}", e))?;
+    drop(tmp_undo);
+    drop(tmp_utxo);
+    drop(tmp_hash_index);
+    drop(tmp_blocks);
+    drop(tmp_meta);
+    drop(tmp_db);
+
+    let after = tip_identity_from_meta(&src_meta)?;
+    if before != after {
+        return Err("tip_changed_during_export".to_string());
     }
+
+    let src = Path::new(data_dir);
+    let meta_src = src.join("datadir_meta.json");
+    let meta_dst = tmp.join("datadir_meta.json");
+    write_datadir_meta_snapshot(&meta_src, &meta_dst)?;
     Ok(())
 }
 
@@ -1578,17 +1623,29 @@ pub fn prevalidate_reorg_candidate(
         return Ok(());
     }
 
-    let src = Path::new(data_dir);
     let tmp = temp_reorg_validation_dir()?;
-    let db_src = src.join("db");
-    let db_dst = tmp.join("db");
-    let meta_src = src.join("datadir_meta.json");
-    let meta_dst = tmp.join("datadir_meta.json");
 
     let result = (|| -> Result<(), String> {
-        copy_dir_recursive(&db_src, &db_dst)?;
-        if meta_src.exists() {
-            fs::copy(&meta_src, &meta_dst).map_err(|e| format!("file_copy_failed: {}", e))?;
+        let mut exported = false;
+        let mut last_err = None;
+        for _ in 0..3 {
+            match export_reorg_validation_db(data_dir, &tmp) {
+                Ok(()) => {
+                    exported = true;
+                    break;
+                }
+                Err(e) if e == "tip_changed_during_export" => {
+                    last_err = Some(e);
+                    let db_dst = tmp.join("db");
+                    let _ = fs::remove_dir_all(&db_dst);
+                    let _ = fs::remove_file(tmp.join("datadir_meta.json"));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if !exported {
+            return Err(last_err.unwrap_or_else(|| "tip_changed_during_export".to_string()));
         }
         let tmp_str = tmp.to_string_lossy().to_string();
         rollback_to_height(&tmp_str, rollback_to)?;
@@ -3292,5 +3349,187 @@ mod tests_a5 {
         let parsed = parse_txs_from_block(&block).expect("legacy keyed block txs should parse");
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].0, txid);
+    }
+
+    #[test]
+    fn export_reorg_validation_db_copies_required_trees() {
+        let data_dir = temp_datadir("export-reorg-validation-db");
+        ensure_datadir_meta(&data_dir, "mainnet").unwrap();
+        bootstrap(&data_dir).unwrap();
+
+        let db = open_db(&data_dir).unwrap();
+        let meta = tree_meta(&db).unwrap();
+        let blocks = tree_blocks(&db).unwrap();
+        let hash_index = tree_hash_index(&db).unwrap();
+        let utxo = tree_utxo(&db).unwrap();
+        let undo = tree_undo(&db).unwrap();
+
+        let block1 = ChainBlock {
+            height: 1,
+            hash32: "11".repeat(32),
+            bits: pow_start_bits(Network::Mainnet),
+            chainwork: work_from_bits(pow_start_bits(Network::Mainnet)),
+            timestamp: Some(1),
+            prevhash32: Some(genesis_hash(Network::Mainnet).to_string()),
+            merkle32: Some("22".repeat(32)),
+            nonce: Some(0),
+            miner: Some("miner-a".to_string()),
+            pow_digest32: Some("33".repeat(32)),
+            txs: None,
+        };
+        put_block_db(&blocks, &block1).unwrap();
+        put_hash_index_db(&hash_index, &block1.hash32, 1).unwrap();
+        put_utxo(&utxo, "aa".repeat(32).as_str(), 0, 123, 1, false);
+        undo.insert(
+            undo_key(1),
+            serde_json::to_vec(&json!({"created":[],"spent":{}})).unwrap(),
+        )
+        .unwrap();
+        set_tip_fields_db(
+            &meta,
+            1,
+            block1.hash32.clone(),
+            block1.chainwork,
+            block1.bits,
+        )
+        .unwrap();
+        db.flush().unwrap();
+
+        let tmp_dir = PathBuf::from(temp_datadir("export-reorg-validation-db-tmp"));
+        export_reorg_validation_db(&data_dir, &tmp_dir).unwrap();
+
+        let tmp_db = sled::open(tmp_dir.join("db")).unwrap();
+        let tmp_meta = tree_meta(&tmp_db).unwrap();
+        let tmp_blocks = tree_blocks(&tmp_db).unwrap();
+        let tmp_hash_index = tree_hash_index(&tmp_db).unwrap();
+        let tmp_utxo = tree_utxo(&tmp_db).unwrap();
+        let tmp_undo = tree_undo(&tmp_db).unwrap();
+
+        assert_eq!(
+            tip_fields_from_tree(&tmp_meta).unwrap().0,
+            1
+        );
+        assert!(block_at_from_tree(&tmp_blocks, 1).is_some());
+        assert!(tmp_hash_index.get(block1.hash32.as_bytes()).unwrap().is_some());
+        assert!(tmp_utxo.get(outpoint_key(&"aa".repeat(32), 0)).unwrap().is_some());
+        assert!(tmp_undo.get(undo_key(1)).unwrap().is_some());
+        assert!(tmp_dir.join("datadir_meta.json").exists());
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn prevalidate_reorg_candidate_succeeds_against_live_db() {
+        let data_dir = temp_datadir("prevalidate-live-export");
+        ensure_datadir_meta(&data_dir, "mainnet").unwrap();
+        bootstrap(&data_dir).unwrap();
+
+        let db = open_db(&data_dir).unwrap();
+        let meta = tree_meta(&db).unwrap();
+        let blocks = tree_blocks(&db).unwrap();
+        let hash_index = tree_hash_index(&db).unwrap();
+        let undo = tree_undo(&db).unwrap();
+
+        fn mine_valid_block(
+            blocks: &sled::Tree,
+            net: Network,
+            height: u64,
+            prevhash32: String,
+            merkle32: String,
+            timestamp: u64,
+            miner: &str,
+        ) -> ChainBlock {
+            let bits = expected_bits_for_next_height(blocks, net, height).expect("expected bits");
+            let chainwork = work_from_bits(bits);
+            let pow_version = netparams::pow_consensus_version(net, height);
+            let anchor = anchor_hash32_from_tree(blocks, pow_version, height);
+            let ds = dataset_for(pow_version, height, anchor);
+
+            let mut nonce = 0u64;
+            loop {
+                let probe = ChainBlock {
+                    height,
+                    hash32: "00".repeat(32),
+                    bits,
+                    chainwork,
+                    timestamp: Some(timestamp),
+                    prevhash32: Some(prevhash32.clone()),
+                    merkle32: Some(merkle32.clone()),
+                    nonce: Some(nonce),
+                    miner: Some(miner.to_string()),
+                    pow_digest32: Some("00".repeat(32)),
+                    txs: None,
+                };
+                let header80 = header80_from_block(&probe).expect("header80");
+                let digest = duta_core::dutahash::pow_digest_for_version(
+                    pow_version,
+                    &header80,
+                    nonce,
+                    height,
+                    anchor,
+                    &ds,
+                );
+                if leading_zero_bits(&digest) >= bits as u32 {
+                    let hex = digest.to_hex();
+                    return ChainBlock {
+                        hash32: hex.clone(),
+                        pow_digest32: Some(hex),
+                        ..probe
+                    };
+                }
+                nonce = nonce.saturating_add(1);
+            }
+        }
+
+        let live_block1 = mine_valid_block(
+            &blocks,
+            Network::Mainnet,
+            1,
+            genesis_hash(Network::Mainnet).to_string(),
+            "22".repeat(32),
+            1,
+            "miner-live",
+        );
+        put_block_db(&blocks, &live_block1).unwrap();
+        put_hash_index_db(&hash_index, &live_block1.hash32, 1).unwrap();
+        undo.insert(
+            undo_key(1),
+            serde_json::to_vec(&json!({"created":[],"spent":{}})).unwrap(),
+        )
+        .unwrap();
+        set_tip_fields_db(
+            &meta,
+            1,
+            live_block1.hash32.clone(),
+            live_block1.chainwork,
+            live_block1.bits,
+        )
+        .unwrap();
+        db.flush().unwrap();
+
+        let candidate = mine_valid_block(
+            &blocks,
+            Network::Mainnet,
+            1,
+            genesis_hash(Network::Mainnet).to_string(),
+            "55".repeat(32),
+            2,
+            "miner-candidate",
+        );
+
+        prevalidate_reorg_candidate(&data_dir, 0, std::slice::from_ref(&candidate)).unwrap();
+
+        // Source DB must remain unchanged after prevalidation.
+        let tip = tip_fields_from_tree(&meta).unwrap();
+        assert_eq!(tip.0, 1);
+        assert_eq!(tip.1, live_block1.hash32);
+
+        drop(undo);
+        drop(hash_index);
+        drop(blocks);
+        drop(meta);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }
