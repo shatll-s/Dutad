@@ -57,6 +57,38 @@ fn txid_from_value(v: &serde_json::Value) -> Result<String, String> {
     store::txid_from_value(v)
 }
 
+fn chain_style_txid_for_submit(v: &serde_json::Value) -> Result<String, String> {
+    let mut tx = v.clone();
+    if let Some(obj) = tx.as_object_mut() {
+        for key in [
+            "size",
+            "txid",
+            "hash",
+            "hex",
+            "vsize",
+            "weight",
+            "confirmations",
+            "blockhash",
+            "height",
+            "in_active_chain",
+            "time",
+            "timereceived",
+        ] {
+            obj.remove(key);
+        }
+    }
+    let body = canon_json::canonical_json_bytes(&tx)?;
+    Ok(hash::sha3_256_hex(&body))
+}
+
+fn submit_path_txid(v: &serde_json::Value) -> Result<String, String> {
+    if v.get("fee").is_some() {
+        chain_style_txid_for_submit(v)
+    } else {
+        store::txid_from_value(v)
+    }
+}
+
 fn required_relay_fee(tx_bytes: usize) -> u64 {
     // Fee market (phase 1): require at least MIN_RELAY_FEE_PER_KB per started 1000 bytes.
     let kb = (tx_bytes.saturating_add(999) / 1000).max(1);
@@ -557,7 +589,7 @@ fn sanitize_mempool_value(v: &serde_json::Value) -> Option<serde_json::Value> {
             if let Some(obj) = tx_for_id.as_object_mut() {
                 obj.remove("size");
             }
-            let new_key = txid_from_value(&tx_for_id).unwrap_or_else(|_| old_key.to_string());
+            let new_key = submit_path_txid(&tx_for_id).unwrap_or_else(|_| old_key.to_string());
             if new_key != old_key {
                 changed = true;
             }
@@ -573,7 +605,7 @@ fn sanitize_mempool_value(v: &serde_json::Value) -> Option<serde_json::Value> {
         if let Some(obj) = tx_for_id.as_object_mut() {
             obj.remove("size");
         }
-        let new_key = txid_from_value(&tx_for_id).unwrap_or_else(|_| old_key.clone());
+        let new_key = submit_path_txid(&tx_for_id).unwrap_or_else(|_| old_key.clone());
         if new_key != *old_key {
             changed = true;
         }
@@ -803,7 +835,7 @@ fn parse_submit_tx_request(
     if !tx.is_object() {
         return Err("invalid_tx");
     }
-    let canonical_txid = txid_from_value(tx).map_err(|_| "invalid_tx")?;
+    let canonical_txid = submit_path_txid(tx).map_err(|_| "invalid_tx")?;
     let txid = v
         .get("txid")
         .and_then(|x| x.as_str())
@@ -879,7 +911,7 @@ fn ingest_tx_with_orphan_fallback(
             let txid = txid_opt
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string())
-                .unwrap_or_else(|| txid_from_value(tx).unwrap_or_else(|_| hash::sha3_256_hex(&tx_bytes)));
+                .unwrap_or_else(|| submit_path_txid(tx).unwrap_or_else(|_| hash::sha3_256_hex(&tx_bytes)));
             let mut mp = load_mempool(data_dir);
             if mp.get("txids").and_then(|x| x.as_array()).is_none() {
                 mp["txids"] = json!([]);
@@ -905,7 +937,7 @@ pub fn ingest_tx(
     if tx_bytes.len() > MAX_TX_BYTES {
         return Err("tx_too_large".to_string());
     }
-    let canonical_txid = txid_from_value(tx).unwrap_or_else(|_| hash::sha3_256_hex(&tx_bytes));
+    let canonical_txid = submit_path_txid(tx).unwrap_or_else(|_| hash::sha3_256_hex(&tx_bytes));
     let txid = txid_opt
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
@@ -1141,10 +1173,10 @@ pub fn handle_submit_tx(
 mod tests {
     use super::{
         enforce_mempool_caps, ingest_tx_p2p, ingest_tx_with_orphan_fallback, load_mempool,
-        parse_submit_tx_request,
+        load_orphan_pool, parse_submit_tx_request,
         prune_confirmed_txids_from_mempool_file, rebuild_mempool_txids,
         reconcile_confirmed_mempool_file, sanitize_mempool_value, save_mempool,
-        txid_from_value, SubmitTxIngestOutcome,
+        submit_path_txid, txid_from_value, SubmitTxIngestOutcome,
         txid_is_valid,
         find_chain_txid_alias,
     };
@@ -1312,6 +1344,19 @@ mod tests {
             })),
             Err("txid_mismatch")
         );
+
+        let fee_tx = json!({
+            "vin":[{"txid":"a","vout":0}],
+            "vout":[{"address":"dut1111111111111111111111111111111111111111","value":1}],
+            "fee": 1000
+        });
+        let fee_canonical = super::chain_style_txid_for_submit(&fee_tx).expect("fee canonical txid");
+        let parsed = parse_submit_tx_request(&json!({
+            "tx": fee_tx,
+            "txid": fee_canonical.to_uppercase()
+        }))
+        .expect("fee payload should parse");
+        assert_eq!(parsed.1.as_deref(), Some(fee_canonical.as_str()));
     }
 
     #[test]
@@ -1353,7 +1398,7 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_mempool_value_ignores_fee_and_size_for_txid_identity() {
+    fn sanitize_mempool_value_keeps_fee_keyed_identity_for_submit_payloads() {
         let tx = json!({
             "vin":[{"txid":"a","vout":0}],
             "vout":[{"address":"dut1111111111111111111111111111111111111111","value":1}],
@@ -1362,7 +1407,7 @@ mod tests {
         });
         let mut tx_for_id = tx.clone();
         tx_for_id.as_object_mut().expect("tx object").remove("size");
-        let canonical = txid_from_value(&tx_for_id).expect("canonical txid");
+        let canonical = submit_path_txid(&tx_for_id).expect("canonical txid");
         let mp = json!({
             "txids": [canonical.clone()],
             "txs": {
@@ -1371,6 +1416,75 @@ mod tests {
         });
 
         assert!(sanitize_mempool_value(&mp).is_none());
+    }
+
+    #[test]
+    fn restore_style_fee_payload_no_longer_rejects_at_parse_submit_path() {
+        let data_dir = temp_datadir("restore-604-submit");
+        crate::store::ensure_datadir_meta(&data_dir, "testnet").unwrap();
+
+        let sk = SigningKey::from_bytes(&[9u8; 32]);
+        let pkh = address::pkh_from_pubkey(&sk.verifying_key().to_bytes());
+        let dest =
+            address::pkh_to_address_for_network(duta_core::netparams::Network::Testnet, &pkh);
+
+        let tx = json!({
+            "vin":[{"txid":"aa".repeat(32),"vout":0,"pubkey":"", "sig":"", "prev_addr":dest}],
+            "vout":[{"address":dest,"value":100_000}],
+            "fee": 10_000
+        });
+        let chain_txid = super::chain_style_txid_for_submit(&tx).expect("chain txid");
+        let submit_txid = submit_path_txid(&tx).expect("submit txid");
+        let parsed = parse_submit_tx_request(&json!({
+            "txid": chain_txid,
+            "tx": tx.clone()
+        }))
+        .expect("restore-style payload should parse");
+        let outcome =
+            ingest_tx_with_orphan_fallback(&data_dir, parsed.1.as_deref(), &parsed.0).expect("ingest");
+        let orphans = load_orphan_pool(&data_dir);
+        let orphan_contains_txid = orphans["txids"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .any(|v| v.as_str().map(|s| s.eq(chain_txid.as_str())).unwrap_or(false))
+            })
+            .unwrap_or(false);
+
+        let mut artifact_root = std::env::temp_dir();
+        std::fs::create_dir_all(&artifact_root).unwrap();
+        artifact_root.push(format!(
+            "wallet-restore-604-runtime-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&artifact_root).unwrap();
+        std::fs::write(
+            artifact_root.join("summary.json"),
+            serde_json::to_vec_pretty(&json!({
+                "submit_path_txid": submit_txid,
+                "chain_path_txid": chain_txid,
+                "txids_equal": submit_txid == chain_txid,
+                "parse_ok": true,
+                "ingest_outcome": match outcome {
+                    SubmitTxIngestOutcome::Accepted(_) => "accepted",
+                    SubmitTxIngestOutcome::Orphaned(_) => "orphaned"
+                },
+                "orphan_contains_txid": orphan_contains_txid
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            artifact_root.join("orphans.after_submit.json"),
+            serde_json::to_vec_pretty(&orphans).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(submit_txid, chain_txid);
+        assert!(matches!(outcome, SubmitTxIngestOutcome::Orphaned(_)));
+        assert!(orphan_contains_txid);
     }
 
     #[test]
