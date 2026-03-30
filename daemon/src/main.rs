@@ -630,7 +630,7 @@ fn ip_is_loopback_or_private(ip: IpAddr) -> bool {
     }
 }
 
-fn request_allows_private_work_burst(request: &tiny_http::Request, kind: &str) -> bool {
+fn request_allows_private_burst(request: &tiny_http::Request, kind: &str) -> bool {
     if kind != "work" {
         return false;
     }
@@ -662,10 +662,9 @@ fn counters_for_kind_ip_mut<'a>(c: &'a mut RateCounters, kind: &str) -> Option<(
 
 fn per_ip_rate_limit(kind: &str, private_work_burst: bool) -> Option<u32> {
     let (_, ip_max) = counters_for_kind_ip_mut(&mut RateCounters::default(), kind)?;
-    Some(if kind == "work" && private_work_burst {
-        WORK_MAX_PER_PRIVATE_IP_PER_SEC
-    } else {
-        ip_max
+    Some(match kind {
+        "work" if private_work_burst => WORK_MAX_PER_PRIVATE_IP_PER_SEC,
+        _ => ip_max,
     })
 }
 
@@ -694,7 +693,7 @@ fn rate_allow(request: &tiny_http::Request, kind: &str) -> bool {
         let Some((ip_ctr, ip_max)) = counters_for_kind_ip_mut(ip_state, kind) else {
             return true;
         };
-        let ip_max = per_ip_rate_limit(kind, request_allows_private_work_burst(request, kind))
+        let ip_max = per_ip_rate_limit(kind, request_allows_private_burst(request, kind))
             .unwrap_or(ip_max);
         if *ip_ctr >= ip_max {
             return false;
@@ -1910,10 +1909,6 @@ fn start_rpc_servers(
             "/submit_tx" => {
                 if !request_is_loopback(&request) {
                     respond_error(request, tiny_http::StatusCode(404), "not_found");
-                    continue;
-                }
-                if !rate_allow(&request, "rpc") {
-                    respond_429(request);
                     continue;
                 }
                 submit_tx::handle_submit_tx(request, &data_dir, respond_json);
