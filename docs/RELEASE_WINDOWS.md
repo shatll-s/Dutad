@@ -44,7 +44,7 @@ dist\duta-release-1.0.4a-windows-x86_64
 The bundle includes:
 
 - the release binaries
-- `manifest.json`
+- `release-build-manifest.json`
 - `sha256sums.txt`
 
 ## Cross-build Windows GNU binaries
