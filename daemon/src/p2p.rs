@@ -887,9 +887,9 @@ fn note_seen_height(h: u64) {
 const MAX_INBOUND: usize = 128;
 const MAX_INBOUND_PER_IP: usize = 8;
 const MAX_INBOUND_PER_SUBNET24: usize = 12;
-const MAX_LINE_BYTES: usize = 512 * 1024;
+const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MSGS_PER_SEC: u32 = 200;
-const MAX_BYTES_PER_SEC: usize = 512 * 1024;
+const MAX_BYTES_PER_SEC: usize = 4 * 1024 * 1024;
 const BAN_THRESHOLD: u32 = 100;
 const BAN_TTL_SECS: u64 = 10 * 60;
 const IP_SCORE_DECAY_SECS: u64 = 10 * 60;
@@ -2189,6 +2189,11 @@ fn read_line_limited<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> std::io::
         return Ok(0);
     }
     if buf.len() > MAX_LINE_BYTES {
+        eprintln!(
+            "[DEBUG] line_too_large: got {} bytes, max {}",
+            buf.len(),
+            MAX_LINE_BYTES
+        );
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "line_too_large",

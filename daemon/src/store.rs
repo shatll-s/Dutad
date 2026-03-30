@@ -771,6 +771,10 @@ fn verify_pow_consensus(blocks: &sled::Tree, net: Network, b: &ChainBlock) -> Re
     let pow_version = netparams::pow_consensus_version(net, b.height);
     let expected_bits = expected_bits_for_next_height(blocks, net, b.height)?;
     if b.bits != expected_bits {
+        eprintln!(
+            "[DEBUG] bits_invalid at height={} expected={} got={} pow_version={} hash={}",
+            b.height, expected_bits, b.bits, pow_version, b.hash32
+        );
         return Err(format!(
             "bits_invalid expected={} got={}",
             expected_bits, b.bits
