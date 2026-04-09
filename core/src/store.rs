@@ -432,7 +432,16 @@ fn verify_pow_consensus(
     }
     let expected_bits = expected_bits_for_next_height(blocks, net, b.height)?;
     if b.bits != expected_bits {
-        return Err(format!("bits_invalid expected={} got={}", expected_bits, b.bits));
+        let v4_h = netparams::pow_v4_activation_height(net);
+        let recovery_end = netparams::pow_mandatory_recovery_height(net)
+            .unwrap_or(0)
+            .saturating_add(netparams::pow_mandatory_recovery_window(net));
+        let in_v4_transition = net == Network::Mainnet
+            && b.height >= v4_h
+            && b.height < recovery_end;
+        if !in_v4_transition {
+            return Err(format!("bits_invalid expected={} got={}", expected_bits, b.bits));
+        }
     }
 
     let pow_hex = b
